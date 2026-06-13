@@ -1,0 +1,100 @@
+# Databricks Asset Bundle for the continuous-experimentation prototype.
+#
+# Deploy with the Databricks CLI (configured for your AWS workspace):
+#   databricks bundle validate
+#   databricks bundle deploy -t dev
+#   databricks bundle run -t dev generate_synthetic_data_backfill
+#   databricks bundle run -t dev funnel_experimentation_pipeline
+#
+# Adjust `catalog`/`schema` defaults below if you used a different
+# Unity Catalog catalog name in setup/00_setup_catalog_schemas.sql.
+
+bundle:
+  name: experimentation_platform
+
+variables:
+  catalog:
+    description: Unity Catalog catalog created in setup/00_setup_catalog_schemas.sql
+    default: experimentation_platform
+  node_type_id:
+    description: Worker node type for the data-generator job cluster
+    default: i3.xlarge
+
+resources:
+  pipelines:
+    funnel_experimentation_pipeline:
+      name: funnel-experimentation-pipeline
+      catalog: ${var.catalog}
+      target: gold
+      development: true
+      photon: true
+      channel: CURRENT
+      # Near-real-time refresh: leave `continuous: false` and instead run
+      # the pipeline on a schedule (see jobs.run_pipeline_on_schedule
+      # below) or set `continuous: true` for always-on streaming.
+      continuous: false
+      libraries:
+        - file:
+            path: ./pipelines/transformations/01_bronze.py
+        - file:
+            path: ./pipelines/transformations/02_silver.py
+        - file:
+            path: ./pipelines/transformations/03_gold.py
+
+  jobs:
+    generate_synthetic_data_backfill:
+      name: generate-synthetic-data-backfill
+      description: One-time backfill - 21 days of users, experiment assignments, and events.
+      tasks:
+        - task_key: generate_backfill
+          notebook_task:
+            notebook_path: ./data_generator/01_generate_synthetic_data.py
+            base_parameters:
+              num_users: "4000"
+              num_days: "21"
+              generate_dimensions: "true"
+          new_cluster:
+            spark_version: 15.4.x-scala2.12
+            node_type_id: ${var.node_type_id}
+            num_workers: 1
+            data_security_mode: SINGLE_USER
+
+    simulate_continuous_event_arrival:
+      name: simulate-continuous-event-arrival
+      description: Appends ~1 day of new events every 15 minutes to mimic a live event stream.
+      tasks:
+        - task_key: generate_incremental
+          notebook_task:
+            notebook_path: ./data_generator/01_generate_synthetic_data.py
+            base_parameters:
+              num_users: "4000"
+              num_days: "1"
+              generate_dimensions: "false"
+          new_cluster:
+            spark_version: 15.4.x-scala2.12
+            node_type_id: ${var.node_type_id}
+            num_workers: 1
+            data_security_mode: SINGLE_USER
+      schedule:
+        quartz_cron_expression: "0 0/15 * * * ?"
+        timezone_id: UTC
+        pause_status: PAUSED  # flip to UNPAUSED once the backfill has run
+
+    run_pipeline_on_schedule:
+      name: run-funnel-experimentation-pipeline
+      description: Triggers a pipeline update every 15 minutes for near-real-time gold tables.
+      tasks:
+        - task_key: run_pipeline
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.funnel_experimentation_pipeline.id}
+      schedule:
+        quartz_cron_expression: "0 5/15 * * * ?"
+        timezone_id: UTC
+        pause_status: PAUSED  # flip to UNPAUSED once the backfill has run
+
+targets:
+  dev:
+    mode: development
+    default: true
+    workspace:
+      host: https://<your-workspace>.cloud.databricks.com
